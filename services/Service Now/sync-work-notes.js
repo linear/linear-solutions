@@ -6,12 +6,19 @@
   var nl = note.indexOf('\n');
   var header = nl > -1 ? note.substring(0, nl) : '';
   var text = (nl > -1 ? note.substring(nl + 1) : note).trim();
-  // Anti-loop: ignore notes written by the integration itself
-  if (!text || /^\[Linear\]/.test(text) || /^Escalated to engineering in Linear/.test(text) || /^Linear escalation failed/.test(text)) return;
+  if (!text || /^\[Linear\]/.test(text)) return; // anti-loop
   var author = header.replace(/^.*? - /, '').replace(/ \(Work notes\)$/, '');
   try {
-    new LinearClient().gql('mutation($i:CommentCreateInput!){ commentCreate(input:$i){ success } }', { i: {
-      issueId: current.u_linear_id + '',
+    var lc = new LinearClient();
+    var threadId = current.u_linear_thread_id + '';
+    if (!threadId) {
+      // Incident escalated before threads existed: open the thread now
+      threadId = lc.createSupportThread(current.u_linear_id + '', current);
+      var gr = new GlideRecord('incident');
+      if (gr.get(current.getUniqueValue())) { gr.u_linear_thread_id = threadId; gr.setWorkflow(false); gr.update(); }
+    }
+    lc.gql('mutation($i:CommentCreateInput!){ commentCreate(input:$i){ success } }', { i: {
+      issueId: current.u_linear_id + '', parentId: threadId,
       body: '**ServiceNow ' + current.number + ' — ' + author + '**\n\n' + text } });
   } catch (e) { gs.error('Linear work note sync failed for ' + current.number + ': ' + e.message); }
 })(current, previous);

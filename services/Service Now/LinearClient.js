@@ -29,7 +29,7 @@ LinearClient.prototype = {
     rm.setRequestBody('grant_type=client_credentials' +
       '&client_id=' + encodeURIComponent(clientId) +
       '&client_secret=' + encodeURIComponent(gs.getProperty('linear.oauth_client_secret')) +
-      '&scope=' + encodeURIComponent(gs.getProperty('linear.oauth_scopes', 'read,write')));
+      '&scope=' + encodeURIComponent(gs.getProperty('linear.oauth_scopes', 'read,write,customer:read,customer:write')));
     var res = rm.execute();
     var body = JSON.parse(res.getBody() || '{}');
     if (res.getStatusCode() != 200 || !body.access_token) {
@@ -102,6 +102,71 @@ LinearClient.prototype = {
         (j + 2 < bytes.length ? chars.charAt(n & 63) : '=');
     }
     return out;
+  },
+
+  // ---------- Connector helpers (Zendesk-style constructs) ----------
+
+  THREAD_MARKER: '**Support thread · ServiceNow ',
+
+  incidentUrl: function(inc) {
+    return gs.getProperty('glide.servlet.uri') + 'incident.do?sys_id=' + inc.getUniqueValue();
+  },
+
+  // Link an incident to an issue (link attachment, like a Zendesk ticket link). Idempotent per issue + URL.
+  linkIncident: function(issueId, inc) {
+    this.gql('mutation($i:AttachmentCreateInput!){ attachmentCreate(input:$i){ success } }', { i: {
+      issueId: issueId, url: this.incidentUrl(inc), title: 'ServiceNow ' + inc.number,
+      subtitle: inc.short_description + '',
+      metadata: { sys_id: inc.getUniqueValue(), number: inc.number + '' } } });
+  },
+
+  // The only comment thread shared with support. Everything outside it stays internal to engineering.
+  createSupportThread: function(issueId, inc) {
+    var body = this.THREAD_MARKER + inc.number + '**\n\n' +
+      'Replies in this thread are shared with the support agent as ServiceNow work notes. ' +
+      'Comments outside this thread stay internal to engineering.';
+    return this.gql('mutation($i:CommentCreateInput!){ commentCreate(input:$i){ comment{ id } } }',
+      { i: { issueId: issueId, body: body } }).commentCreate.comment.id;
+  },
+
+  // Customer from the incident: company, then caller e-mail domain, then linear.default_customer.
+  customerFor: function(inc) {
+    var name = (inc.company.getDisplayValue() + '').trim();
+    var email = (inc.caller_id.email + '').toLowerCase();
+    var domain = email.indexOf('@') > -1 ? email.split('@')[1] : '';
+    if (/^(gmail|googlemail|outlook|hotmail|live|yahoo|icloud|me|aol|proton|protonmail|example)\./.test(domain)) domain = '';
+    if (!name) name = gs.getProperty('linear.default_customer', '');
+    if (!name && domain) name = domain;
+    return { name: name, domain: domain };
+  },
+
+  addCustomerRequest: function(issueId, inc) {
+    var cu = this.customerFor(inc);
+    if (!cu.name) return;
+    var found = this.gql('query($n:String!){ customers(filter:{name:{eqIgnoreCase:$n}}){ nodes{ id } } }', { n: cu.name }).customers.nodes;
+    var cid;
+    if (found.length) { cid = found[0].id; }
+    else {
+      var input = { name: cu.name };
+      if (cu.domain) input.domains = [cu.domain];
+      cid = this.gql('mutation($i:CustomerCreateInput!){ customerCreate(input:$i){ customer{ id } } }', { i: input }).customerCreate.customer.id;
+    }
+    this.gql('mutation($i:CustomerNeedCreateInput!){ customerNeedCreate(input:$i){ success } }', { i: {
+      customerId: cid, issueId: issueId,
+      body: '> ' + ((inc.description + '') || (inc.short_description + '')).replace(/\n/g, '\n> ') + '\n\n' +
+        '— ' + inc.caller_id.getDisplayValue() + ', ServiceNow ' + inc.number + ' (' + this.incidentUrl(inc) + ')' } });
+  },
+
+  // Put the incident on hold while engineering owns the work.
+  holdForEngineering: function(gr) {
+    gr.state = 3; // On Hold
+    gr.hold_reason = gs.getProperty('linear.hold_reason', '');
+  },
+
+  // Zendesk-style "reopen": hand the incident back to the agent.
+  reopen: function(gr) {
+    gr.state = parseInt(gs.getProperty('linear.reopen_state', '2'), 10); // 2 = In Progress
+    gr.hold_reason = '';
   },
 
   type: 'LinearClient'
