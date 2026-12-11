@@ -13,9 +13,11 @@ One codebase covers two setups. Only the credentials and webhook verification ch
 
 ## What it does
 
-1. **Escalate.** An agent checks *Escalate to engineering (Linear)* on an incident. ServiceNow creates one issue in the target team’s **Triage**, attaches the incident URL (that URL is the idempotency key), and files a Customer Request.
-2. **Notes ↔ comments.** A new work note becomes a Linear comment. A Linear comment becomes a work note. Messages this connector wrote are not sent back.
-3. **Status.** A Linear state change becomes a work note. `started` also moves the incident to *In Progress*. `completed` asks the agent to review the fix and does **not** resolve the incident.
+The constructs mirror the Zendesk integration: a link attachment on the issue, a Customer Request, a note on every status change, and the incident handed back to the agent when engineering is done.
+
+1. **Escalate.** An agent checks *Escalate to engineering (Linear)* on an incident. ServiceNow creates one issue in the target team’s **Triage** (or reuses the issue already linked to that incident), attaches the incident URL (that URL is the idempotency key), files a Customer Request, opens a **support thread** on the issue, and puts the incident **On Hold · Awaiting Engineering**.
+2. **Support thread, both ways.** Every work note becomes a reply in the support thread. Every reply in that thread becomes a work note. Comments outside the thread stay internal to engineering and never reach ServiceNow.
+3. **Status, Linear → ServiceNow.** Every state change writes a work note with the exact state name. The incident state follows the Linear state type, and `completed` or `canceled` reopens the incident for the agent. The connector never resolves the incident: the agent does, after talking to the customer.
 
 ```mermaid
 flowchart LR
@@ -35,10 +37,12 @@ flowchart LR
   subgraph linear [Linear]
     API[GraphQL API]
     Issue[Issue in Triage]
+    Thread[Support thread]
     API --> Issue
+    Issue --> Thread
   end
 
-  Client -->|issue, attachment, comment, customer request| API
+  Client -->|issue, attachment, customer request, thread replies| API
   Issue -->|Issue and Comment webhooks| Webhook
 ```
 
@@ -51,7 +55,7 @@ flowchart LR
 | [`sync-work-notes.js`](sync-work-notes.js) | Business rule on Incident | After update, order 300 |
 | [`linear-webhook.js`](linear-webhook.js) | Scripted REST `POST /webhook` | Linear sends Issue and Comment events |
 
-`LinearClient` picks the auth mode itself. If `linear.oauth_client_id` and `linear.oauth_client_secret` are both set, it uses OAuth (Method B). Otherwise it sends `linear.api_key` (Method A).
+`LinearClient` picks the auth mode itself. If `linear.oauth_client_id` and `linear.oauth_client_secret` are both set, it uses OAuth (Method B). Otherwise it sends `linear.api_key` (Method A). It also holds the shared connector helpers: link an incident, open a support thread, file a Customer Request, hold and reopen an incident.
 
 ## Flows
 
@@ -70,20 +74,21 @@ sequenceDiagram
   Rule->>Linear: attachmentsForURL(incident URL)
   alt No issue linked yet
     Rule->>Linear: Find team and its Triage state
-    Rule->>Linear: issueCreate
+    Rule->>Linear: issueCreate (optional template)
     Rule->>Linear: attachmentCreate (incident URL)
     Rule->>Linear: customerNeedCreate
   end
-  Rule->>Incident: Save issue id, URL, and a work note
+  Rule->>Linear: commentCreate (support thread root)
+  Rule->>Incident: Save issue id, URL, thread id, On Hold, work note
 ```
 
 The incident URL is `glide.servlet.uri` plus `incident.do?sys_id=…`. A second save of the same incident finds that attachment and does not create another issue.
 
-Priority map (ServiceNow value → Linear priority): `1→1`, `2→2`, `3→3`, `4→4`, `5→4`. Anything else is Linear priority `0` (no priority). The issue is created in Triage only when the team has Triage enabled and a Triage state exists.
+Priority map (ServiceNow value → Linear priority): `1→1`, `2→2`, `3→3`, `4→4`, `5→4`. Anything else is Linear priority `0` (no priority). The issue is created in Triage only when the team has Triage enabled and a Triage state exists. Set `linear.template_id` to create it from a Linear template.
 
-If the Customer Request fails, escalation still succeeds. The failure is logged with `gs.warn`. Any other failure is written back as a work note: `Linear escalation failed: …`.
+The Customer Request uses the incident’s company, then the caller’s e-mail domain (consumer domains such as gmail.com are ignored), then `linear.default_customer`. A missing customer is created. If the Customer Request fails, escalation still succeeds and the failure is logged with `gs.warn`. Any other failure is written back as a work note: `[Linear] Escalation failed: …`.
 
-### Work notes and comments
+### Support thread
 
 ```mermaid
 sequenceDiagram
@@ -92,22 +97,17 @@ sequenceDiagram
   participant Linear
 
   Agent->>Incident: Work note
-  Incident->>Linear: Comment starting with **ServiceNow INC…
+  Incident->>Linear: Reply in the support thread, starting with **ServiceNow INC…
   Note over Linear: That prefix is not echoed back
 
-  Linear->>Incident: Comment
+  Linear->>Incident: Reply in the support thread
   Incident->>Incident: Work note starting with [Linear]
-  Note over Incident: That prefix is not echoed back
+  Note over Linear: Top-level comments stay internal
 ```
 
-Outbound, the journal entry is split into author and text. These notes are ignored so the two sides do not loop:
+The thread root is a comment starting with `**Support thread · ServiceNow INC…**`. Its id is stored in `u_linear_thread_id`. An incident escalated before threads existed gets one on its next work note.
 
-- empty text
-- text starting with `[Linear]`
-- `Escalated to engineering in Linear…`
-- `Linear escalation failed…`
-
-The Linear comment body is:
+Outbound, the journal entry is split into author and text. Empty notes and notes starting with `[Linear]` are ignored so the two sides do not loop. The reply body is:
 
 ```text
 **ServiceNow INC0012345 — Ada Lovelace**
@@ -115,20 +115,21 @@ The Linear comment body is:
 The work note text
 ```
 
-Inbound, comments whose body starts with optional whitespace and `**ServiceNow ` are ignored. Linear stores Markdown, so a prefix like `[SN]` can come back escaped as `\[SN\]`. Match the prefix the way it is actually stored.
+Inbound, only replies (comments with a parent) are synced, to every incident whose `u_linear_thread_id` is that parent. Replies starting with `**ServiceNow ` and the thread root itself are ignored. Linear stores Markdown, so a prefix like `[SN]` can come back escaped as `\[SN\]`. Match the prefix the way it is actually stored.
 
 ### Status
 
-The webhook handles an Issue update only when `updatedFrom.stateId` is present. It does not trust the webhook body for the new state. It loads the issue from the API, finds the incident by `u_linear_id`, and writes a work note prefixed with `[Linear]`.
+The webhook handles an Issue update only when `updatedFrom.stateId` is present. It does not trust the webhook body for the new state. It loads the issue from the API, finds the incidents by `u_linear_id`, and writes a work note prefixed with `[Linear]` with the exact state name.
 
 | Linear state type | Incident change | Work note |
 | --- | --- | --- |
-| `started` | State set to `2` (*In Progress*) only if the current state is lower | Engineering is working on it |
-| `completed` | No state change | Fix delivered, please review |
-| `canceled` | No state change | Closed by engineering, back to the support queue |
+| `triage` | On Hold · `linear.hold_reason` | Back in Triage |
+| `backlog`, `unstarted` | On Hold · `linear.hold_reason` | Accepted by the team, with priority and assignee. Not started yet |
+| `started` | State `2` (*In Progress*) | Engineering is working on it (one note per started state) |
+| `completed` | Reopened to `linear.reopen_state` if `linear.reopen_on_completed` | Fix delivered, please review and update the customer |
+| `canceled` | Reopened to `linear.reopen_state` if `linear.reopen_on_canceled` | Closed by engineering without a fix, back to the support queue |
+| `canceled` or `duplicate` with a `duplicate` relation | Follows the canonical issue’s state | Marked as a duplicate. The link moves to the canonical issue and a new support thread opens there |
 | anything else | No state change | Moved to the new state name |
-
-A new Linear comment is re-fetched the same way, then written as `[Linear] {author} on {identifier}: {body}`.
 
 ## Authentication
 
@@ -190,7 +191,7 @@ Linear sends a **hex** digest in `Linear-Signature`. `SncAuthentication.encode(b
 
 Say these limits out loud for Method A: every action shows up as the key owner, the integration stops if they leave, and the endpoint accepts unauthenticated calls. The script still re-reads Linear before writing, which limits what a forged body can do, but it does not prove the caller is Linear.
 
-### 2. Add the incident fields
+### 2. Add the incident fields and hold reason
 
 Add each field **once** on the Incident form.
 
@@ -199,23 +200,31 @@ Add each field **once** on the Incident form.
 | `u_escalate_to_linear` | True/False | Escalate to engineering (Linear) | Default false |
 | `u_linear_url` | URL | Linear issue | Read-only |
 | `u_linear_id` | String (40) | Linear issue ID | Read-only |
+| `u_linear_thread_id` | String (40) | Linear support thread ID | Read-only |
 
 Creating fields with the Table API also places them on the form. If you then place them by hand, the checkbox appears twice and the empty copy clears it on save. Keep one copy, then flush the cache with `cache.do`.
+
+Add a choice on Incident › *On hold reason* (`hold_reason`): value `6`, label **Awaiting Engineering**.
 
 ### 3. Set system properties
 
 | Name | Type | Method A | Method B |
 | --- | --- | --- | --- |
 | `linear.team_key` | string | Team key, for example `ENG` | Team key, for example `ENG` |
-| `linear.default_customer` | string | Customer name to attach | Customer name to attach |
+| `linear.template_id` | string | Optional Linear template ID | Optional Linear template ID |
+| `linear.default_customer` | string | Fallback customer name | Fallback customer name |
+| `linear.hold_reason` | string | `6` | `6` |
+| `linear.reopen_state` | string | `2` (In Progress) | `2` (In Progress) |
+| `linear.reopen_on_completed` | true/false | `true` | `true` |
+| `linear.reopen_on_canceled` | true/false | `true` | `true` |
 | `linear.api_key` | password2 | Personal API key | Leave empty |
 | `linear.oauth_client_id` | string | — | OAuth client ID |
 | `linear.oauth_client_secret` | password2 | — | OAuth client secret |
-| `linear.oauth_scopes` | string | — | `read,write` |
+| `linear.oauth_scopes` | string | — | `read,write,customer:read,customer:write` |
 | `linear.webhook_secret` | password2 | — | Webhook signing secret |
 | `linear.webhook_verify` | true/false | `false` | `true` |
 
-`linear.team_key` defaults to `ENG` and `linear.default_customer` defaults to `Pearson` when the property is missing. Replace both for any other customer. In production, prefer a Credential or OAuth profile over system properties.
+`linear.team_key` defaults to `ENG` when the property is missing. The OAuth app needs `customer:read` and `customer:write` on top of `read,write`: without them, Customer Requests fail (logged with `gs.warn`) while escalation still works. In production, prefer a Credential or OAuth profile over system properties.
 
 ### 4. Install the Script Include
 
@@ -270,14 +279,16 @@ https://<instance>.service-now.com/api/<namespace>/linear/webhook
 
 ### 8. Check it
 
-1. Check the escalation flag. One issue appears in Triage, linked to the incident, with a Customer Request.
-2. Add a work note. It appears once as a Linear comment. In Method B the author is the OAuth app.
-3. Comment on the issue. It appears once as a work note prefixed with `[Linear]`.
-4. Move the issue to a started state. The incident moves to *In Progress* if it was still *New*.
-5. Move the issue to a completed state. The incident gets a review note and stays open.
-6. Method B: POST to the endpoint with no signature or a wrong signature. The response is `401`.
+1. Check the escalation flag. One issue appears in Triage, linked to the incident, with a Customer Request and a support thread. The incident is On Hold · Awaiting Engineering.
+2. Add a work note. It appears once as a reply in the support thread. In Method B the author is the OAuth app.
+3. Reply in the support thread. It appears once as a work note prefixed with `[Linear]`. A top-level comment does not.
+4. Move the issue through Todo, In Progress, and Done. Each change writes one work note, and the incident goes On Hold, In Progress, then reopened.
+5. Mark the issue as a duplicate. The incident follows the canonical issue.
+6. Method B: POST to the endpoint with no signature, a wrong signature, or a stale timestamp. The response is `401`.
 
 Wake a Personal Developer Instance before a customer call. Hibernated instances do not receive webhooks.
+
+Known gaps: re-escalating an incident reuses its issue but opens a second support thread. Several incidents linked to one issue each get their own thread, like several Zendesk tickets on one issue.
 
 ## Production checklist
 
