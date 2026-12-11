@@ -11,8 +11,6 @@ One codebase covers two setups. Only the credentials and webhook verification ch
 | Webhook | Open endpoint. The script still re-reads Linear before it writes | HMAC signature and a 60-second freshness check |
 | Breaks when | That person leaves, or the key is revoked | The client secret is rotated and not updated |
 
-Source playbook: [ServiceNow ↔ Linear — lightweight connector: two methods](https://linear.app/linear/document/servicenow-linear-lightweight-connector-two-methods-se-playbook-0a771f0becc7).
-
 ## What it does
 
 1. **Escalate.** An agent checks *Escalate to engineering (Linear)* on an incident. ServiceNow creates one issue in the target team’s **Triage**, attaches the incident URL (that URL is the idempotency key), and files a Customer Request.
